@@ -1,0 +1,129 @@
+# Reflection: locking, and the path to many instances
+
+## What the lock protects
+
+Every decision is a read-modify-write on one (client_id, endpoint) pair.
+Policy A evicts expired timestamps, counts what is left, and appends the new
+request if there is room. Policy B refills the bucket for the elapsed time,
+compares the budget with one token, and spends it. If two threads interleave
+inside that sequence, both can see the last free slot and both append, so a
+limit of 5 admits 6. Or both read the same token count, and one decrement is
+lost. The counters behind stats() are read-modify-writes too. And two threads
+that both find a pair missing can each create its state, one silently
+replacing the other along with the request it recorded.
+
+So RateLimiter has one threading.Lock guarding the state map and both
+counters. check() holds it from reading the clock to bumping a counter, and
+stats() holds it while copying the numbers out. Two details matter more than
+they look:
+
+- The clock is read inside the lock. If a thread read the time and then
+  queued for the lock, a later timestamp could be appended before an earlier
+  one. The deque would then be out of order, evicting from the left would
+  leave expired requests counted, and a bucket could see negative elapsed
+  time. Inside the lock, each pair's timestamps never decrease. The clock is
+  time.monotonic, so a wall-clock step (NTP, a manual change) can neither
+  expire a window nor refill a bucket.
+- stats() takes the same lock, so a snapshot is never torn: it cannot report
+  a key whose admission has not been counted yet.
+
+Why one coarse lock? The critical section is tiny and bounded: a dict lookup,
+amortised O(1) deque work (each timestamp is appended once and evicted once),
+a little arithmetic, and no I/O, logging or callbacks. That is
+microseconds, against an LLM call of hundreds of milliseconds or more. In
+exchange, every decision is linearizable and every snapshot consistent, which
+is easy to reason about and to test. In this particular server the lock is
+rarely contended: aiohttp runs handlers on a single event-loop thread. It is
+there because the contract allows check() and stats() from several threads (a
+thread pool, a threaded server), and because free-threaded CPython removes
+the GIL's accidental protection.
+
+I tested the locking rather than trusting it. Eight threads, released together
+by a barrier, with sys.setswitchinterval(1e-6) forcing constant interleaving,
+make 2000 checks against one key with 500 slots, under each policy. Exactly
+500 must be admitted, and stats() must report 500 allowed and 1500 rejected.
+Removing the lock made this test fail in 5 runs out of 5.
+
+## When one lock stops being enough
+
+The cost of a global lock is that unrelated pairs wait for each other. Under
+the GIL that costs almost nothing, since Python code cannot run in parallel
+anyway. It would start to matter on free-threaded Python with many cores, or
+if anything slow crept into the critical section. The next step would be lock
+striping: hash each key to one of, say, 64 stripes, each with its own lock,
+state map and counters. I would not create a lock per key on demand: creating
+it needs synchronization of its own, and the locks pile up as keys churn.
+Striping has a price, though. stats() must either take every stripe's lock in
+a fixed order (consistent but expensive) or sum the stripes without locking
+(cheap but slightly stale). I would make that trade only once a profiler
+showed contention.
+
+Memory is the other single-process limit. Tracked pairs are never forgotten:
+test_client.py expects active_keys to keep counting pairs whose windows have
+expired, and client_id comes straight from the X-Client-ID header, so any
+caller can mint unlimited keys. In production I would limit authenticated
+identities rather than a header, and evict idle state. A pair with an empty
+window (A) or a full bucket (B) behaves exactly like one never seen, so
+dropping it changes no decision, only what active_keys means. Policy A also
+keeps one timestamp per counted request, O(limit) memory per key. For large
+limits, a sliding-window counter (two fixed windows, weighted) needs O(1)
+memory at the cost of being approximate.
+
+## The multi-instance path
+
+With N gateway instances behind a load balancer, each in-memory limiter sees
+only its share of a client's traffic. Round-robin routing lets a client
+through up to N x limit times per window, uneven routing makes the effective
+limit unpredictable, and every deploy hands every client a fresh burst. The
+options, in increasing order of coordination:
+
+1. Sticky routing. Hash client_id to an instance at the load balancer and
+   keep this code unchanged. It needs no new infrastructure, but scaling out
+   or losing an instance moves keys and resets their state, and one heavy
+   client lands entirely on one instance.
+
+2. Split the budget. Each instance enforces limit / N. It needs no
+   coordination, but it is only right when traffic is spread evenly, it
+   breaks for small limits (5 across 3 instances), and N changes with
+   autoscaling.
+
+3. A shared store with atomic decisions. This is the real answer: move the
+   state into Redis and make each decision one atomic server-side operation,
+   a Lua script or Redis Function. That is exactly the critical section my
+   lock protects, relocated. Policy A becomes a sorted set per key:
+   ZREMRANGEBYSCORE to evict, ZCARD to count, ZADD if there is room, the
+   oldest score for reset_after_ms, and PEXPIRE so idle keys clean themselves
+   up, which also solves the memory problem. Policy B becomes a hash of
+   {tokens, updated_at}, or GCRA, which stores one "theoretical arrival time"
+   per key. Three rules carry over from the in-process design. Never split
+   the read and the write into separate round trips: that reintroduces the
+   check-then-act race. Take "now" from one clock, the store's (TIME inside
+   the script), because gateway clocks drift and monotonic clocks are not
+   comparable across machines. And keep the script small, because it now
+   serialises a whole shard. The cost is one round trip per request,
+   typically well under a millisecond inside a datacenter, which is noise
+   next to LLM latency. Keys spread across shards by hash (Redis Cluster),
+   and the counters become INCRs or, better, ordinary metrics aggregated
+   across instances.
+
+   This option also needs a policy for when the store is unreachable. For an
+   LLM gateway, where the scarce resource is expensive upstream capacity, I
+   would degrade to a local limiter enforcing a conservative share (limit / N)
+   rather than fail fully open or fully closed.
+
+4. Local leases, if round trips ever matter. Each instance claims a batch of
+   tokens from the store, spends them locally, and claims more when it runs
+   low. Over- or under-admission is bounded by the lease size, in exchange
+   for far fewer round trips.
+
+What I would keep from this implementation is its shape: a policy is a
+function of (state, now, parameters) that returns a decision and the new
+state, and something around it guarantees one decision at a time per key.
+Today that something is a threading.Lock around a dict; tomorrow it is a Lua
+script around a Redis key. Because each policy depends only on the stored
+state, the current time and the parameters, the same test cases, run against a
+controlled clock, can check both versions. For an LLM gateway I would also
+revisit what is counted: a request limit treats a 10-token prompt and a
+100k-token prompt alike. The token bucket generalises directly to spending n
+units per request, using an estimated token count that is reconciled after
+the response, which is closer to how LLM capacity is actually metered.
