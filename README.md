@@ -78,6 +78,10 @@ python test_client.py            # end-to-end, needs the server running in anoth
 | `test_client.py` | End-to-end test against the live server |
 | `REFLECTION.essay` | Locking rationale + path to a multi-instance design |
 
+## License
+
+MIT — see [`LICENSE`](LICENSE).
+
 ## Credit
 
 Inspired by and built on the problem statement and starter scaffolding from [LeetCode's Projects](https://leetcode.com/project/) section.
