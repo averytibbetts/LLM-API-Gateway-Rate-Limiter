@@ -49,7 +49,7 @@ curl http://localhost:8080/stats
 - **One lock, held across the whole decision.** `check()`/`stats()` are each a single read-modify-write on shared state; the lock makes that atomic so two threads can't both grab the last slot or double-count a rejection.
 - **Monotonic clock.** Uses `time.monotonic()`, not wall-clock time, so an NTP step or manual clock change can't expire a window early or over-refill a bucket.
 - **Tested under real contention, not just logic.** `test_rate_limiter_extra.py` runs 8 threads against one key with `sys.setswitchinterval` forcing interleaving, and asserts the exact admit count — this fails reliably if the lock is removed.
-- **Why it doesn't scale past one process, and what would fix that** (lock striping, a Redis-backed atomic decision, degrade-on-store-failure) is written up in [`REFLECTION.essay`](REFLECTION.essay).
+- **Doesn't scale past one process as-is.** Fixing that would mean lock striping for contention, then moving state to a shared store (e.g. Redis) with the decision made atomically server-side (a Lua script), plus a fallback policy for when that store is unreachable.
 
 ## Tests
 
@@ -62,7 +62,7 @@ python test_client.py            # end-to-end, needs the server running in anoth
 
 ## Known limitations
 
-- In-memory, single-process — state is lost on restart and isn't shared across instances (see `REFLECTION.essay` for the Redis-backed path).
+- In-memory, single-process — state is lost on restart and isn't shared across instances.
 - `X-Client-ID` is self-reported, not authenticated.
 - Tracked keys are never evicted (grows unbounded over long uptime).
 - Counts requests, not LLM tokens — a huge prompt costs the same as a tiny one.
@@ -76,7 +76,6 @@ python test_client.py            # end-to-end, needs the server running in anoth
 | `server.py` | aiohttp gateway that calls the limiter |
 | `test_rate_limiter.py`, `test_rate_limiter_extra.py` | Unit tests |
 | `test_client.py` | End-to-end test against the live server |
-| `REFLECTION.essay` | Locking rationale + path to a multi-instance design |
 
 ## License
 
